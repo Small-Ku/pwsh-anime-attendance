@@ -821,10 +821,18 @@ Describe 'Fuhouse reports partial failures for individual tasks' {
 	}
 	BeforeEach {
 		$script:fuhouseScenario = 'signfailure'
-		$script:fuhouseProfile = [pscustomobject]@{ cookies = 'PHPSESSID=test-cookie' }
-		$script:fuhouseConfig = [pscustomobject]@{ base_url = 'https://example.invalid'; user_agent = 'test'; discord_text = $null }
+		$script:fuhouseProfile = [pscustomobject]@{ cookies = 'PHPSESSID=synthetic-test-cookie-1234' }
+		$script:fuhouseConfig = [pscustomobject]@{ base_url = 'https://boylove.cc'; user_agent = 'test'; discord_text = $null }
 		Mock Invoke-FuhouseRequest {
-			if ($Uri -like '*/home/user/index.html') { return '<p class="name">Example</p><script>__PC_HISTORY_UID = 12345</script>' }
+			if ($Uri -like '*/home/user/index.html') {
+				if ($script:fuhouseScenario -eq 'profileMarkupChanged') {
+					return [pscustomobject]@{ Content = '<p>New profile markup</p>'; StatusCode = 200; FinalUri = [uri]'https://boylove.cc/home/user/index.html'; SessionCookieState = 'Unchanged'; HasSetCookie = $true }
+				}
+				if ($script:fuhouseScenario -eq 'loginRedirect') {
+					return [pscustomobject]@{ Content = '<form></form>'; StatusCode = 200; FinalUri = [uri]'https://boylove.cc/home/login/index.html'; SessionCookieState = 'Changed'; HasSetCookie = $true }
+				}
+				return [pscustomobject]@{ Content = '<p class="name">Example</p><script>__PC_HISTORY_UID = 12345</script>'; StatusCode = 200; FinalUri = [uri]$Uri; SessionCookieState = 'Unchanged'; HasSetCookie = $true }
+			}
 			if ($Uri -like '*/home/Api/signupNew.html') {
 				if ($script:fuhouseScenario -eq 'signfailure') { return [pscustomobject]@{ code = 500; msg = 'synthetic sign failure' } }
 				return [pscustomobject]@{ code = 2000; msg = 'signed' }
@@ -832,6 +840,22 @@ Describe 'Fuhouse reports partial failures for individual tasks' {
 			if ($Uri -like '*/home/signup/completetask') { return [pscustomobject]@{ code = 400; msg = 'already claimed' } }
 			throw "Unexpected synthetic request $Uri"
 		}
+	}
+
+	It 'does not claim session expiry when a successful profile response lacks expected markup' {
+		$script:fuhouseScenario = 'profileMarkupChanged'
+		$r = Invoke-FuhouseAttendance -Profiie $script:fuhouseProfile -Config $script:fuhouseConfig -Embed (Initialize-DiscordEmbed) -IsReusing $false
+		$r.Kind | Should -Be 'Failure'
+		$r.Reason | Should -Be 'ProfileEvidenceMissing'
+		Should -Invoke Invoke-FuhouseRequest -Exactly 0 -ParameterFilter { $Uri -like '*/home/Api/signupNew.html' }
+	}
+
+	It 'recognizes a same-origin redirect to login and does not attempt signing' {
+		$script:fuhouseScenario = 'loginRedirect'
+		$r = Invoke-FuhouseAttendance -Profiie $script:fuhouseProfile -Config $script:fuhouseConfig -Embed (Initialize-DiscordEmbed) -IsReusing $false
+		$r.Kind | Should -Be 'Failure'
+		$r.Reason | Should -Be 'AuthenticationFailed'
+		Should -Invoke Invoke-FuhouseRequest -Exactly 0 -ParameterFilter { $Uri -like '*/home/Api/signupNew.html' }
 	}
 
 	It 'does not show a green aggregate when sign-in fails but tasks are claimed' {

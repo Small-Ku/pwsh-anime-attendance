@@ -4,24 +4,79 @@
 
 function Select-FuhouseCookie {
 	param($Profile)
-	
+
 	$jar = @{}
-	$CookieString = $Profile.cookies
-	if ($CookieString) {
-		foreach ($c in ($CookieString -split ';')) {
-			$c = $c.Trim()
-			if ($c) {
-				$c_pair = $c -split '=', 2
-				if ($c_pair.Count -eq 2) {
-					$jar[$c_pair[0]] = $c_pair[1]
-				}
+	$cookieString = [string]$Profile.cookies
+	foreach ($c in ($cookieString -split ';')) {
+		$pair = $c.Trim() -split '=', 2
+		if ($pair.Count -eq 2) { $jar[$pair[0]] = $pair[1] }
+	}
+	# Rotation requires exactly one correctly named and bounded PHP session ID.
+	$seed = $null
+	if ([regex]::Matches($cookieString, '(?i)(?:^|;)[ \t]*PHPSESSID[ \t]*=').Count -eq 1) {
+		$match = [regex]::Match($cookieString, '(?:^|;)[ \t]*PHPSESSID[ \t]*=[ \t]*(?<id>[A-Za-z0-9,-]{16,256})(?=[ \t]*(?:;|$))')
+		if ($match.Success) { $seed = $match.Groups['id'] }
+	}
+	$sessionIds = @([regex]::Matches($cookieString, '(?:^|;)[ \t]*(?i:PHPSESSID)[ \t]*=[ \t]*(?<id>[A-Za-z0-9,-]{16,256})(?=[ \t]*(?:;|$))') | ForEach-Object { $_.Groups['id'].Value })
+	return @{ IsValid = $jar.ContainsKey('PHPSESSID'); Jar = $jar; Seed = $seed; SessionIds = $sessionIds }
+}
+
+function Get-FuhouseSessionId {
+	param($Session, [uri]$ProfileUri)
+	$cookies = @($Session.Cookies.GetCookies($ProfileUri) | Where-Object { $_.Name -ceq 'PHPSESSID' -and -not $_.Expired })
+	foreach ($cookie in $cookies) { Register-LogSecret -Secret $cookie.Value -Label 'token' }
+	if ($cookies.Count) { Register-GitHubLogMasks }
+	if ($cookies.Count -eq 1 -and $cookies[0].Value -cmatch '^[A-Za-z0-9,-]{16,256}$') { return $cookies[0].Value }
+}
+
+function Get-FuhouseProfileEvidence {
+	param($Page, [uri]$ProfileUri)
+	$displayName = 'Unknown'
+	$uid = 'Unknown'
+	$content = $Page.Content
+	if ($content -match 'class="namebars"[^>]*>\s*([^\s<]+)\s*</a>' -or
+		$content -match 'class="name"[^>]*>\s*([^\s<]+)\s*</p>') { $displayName = $Matches[1].Trim() }
+	$uids = @([regex]::Matches([string]$content, '__PC_HISTORY_UID\s*=\s*(\d+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+	if ($uids.Count -eq 1) { $uid = $uids[0] }
+	$uri = $Page.FinalUri
+	$verified = $Page.StatusCode -eq 200 -and $uri -and $uri.IsAbsoluteUri -and
+		$uri.Scheme -eq 'https' -and $uri.Authority -eq $ProfileUri.Authority -and
+		$uri.AbsolutePath -ceq $ProfileUri.AbsolutePath -and -not $uri.UserInfo -and
+		$uid -cmatch '^[0-9]{1,32}$' -and $displayName -cne 'Unknown'
+	return @{ DisplayName = $displayName; Uid = $uid; Verified = $verified }
+}
+
+function Sync-FuhouseSessionRotation {
+	param($Session, [uri]$ProfileUri, $Headers, [string]$UserAgent, $Profiie, $Seed, [string]$Uid)
+	# Verify the exact changed session against the account observed this run.
+	try {
+		for ($attempt = 0; $attempt -lt 2; $attempt++) {
+			$candidate = Get-FuhouseSessionId -Session $Session -ProfileUri $ProfileUri
+			if (-not $candidate) { break }
+			if ($candidate -ceq $Seed.Value) { return 'Unchanged' }
+			$page = Invoke-FuhouseRequest -Uri $ProfileUri.AbsoluteUri -Method 'Get' -Headers $Headers -UserAgent $UserAgent -Session $Session -ProfilePage
+			$identity = Get-FuhouseProfileEvidence -Page $page -ProfileUri $ProfileUri
+			if (-not $identity.Verified -or $identity.Uid -cne $Uid) { break }
+			if ($candidate -cne (Get-FuhouseSessionId -Session $Session -ProfileUri $ProfileUri)) { continue }
+
+			# Update the same in-memory configuration as Skland and Discord.
+			# Never reuse another profile's session or save an unbound profile.
+			$original = $Profiie.cookies
+			$bound = $false
+			foreach ($profile in $script:conf.profiles) {
+				if ($profile.platform -ine 'fuhouse') { continue }
+				if ([object]::ReferenceEquals($profile, $Profiie)) { $bound = $true; continue }
+				if ((Select-FuhouseCookie -Profile $profile).SessionIds -ccontains $candidate) { return 'Unconfirmed' }
 			}
-		}
-		if ($jar.ContainsKey('PHPSESSID')) {
-			return @{ IsValid = $true; Jar = $jar }
+			if (-not $bound -or -not $script:AnimeAttendanceConfigPath) { break }
+			$Profiie.cookies = $original.Substring(0, $Seed.Index) + $candidate + $original.Substring($Seed.Index + $Seed.Length)
+			try { Save-AnimeAttendanceConfig -Config $script:conf -Path $script:AnimeAttendanceConfigPath }
+			catch { $Profiie.cookies = $original; throw }
+			return 'Persisted'
 		}
 	}
-	return @{ IsValid = $false }
+	catch {}
+	return 'Unconfirmed'
 }
 
 function Invoke-FuhouseRequest {
@@ -31,7 +86,8 @@ function Invoke-FuhouseRequest {
 		[string]$Body = $null,
 		$Headers,
 		[string]$UserAgent,
-		$Session
+		$Session,
+		[switch]$ProfilePage
 	)
 
 	$params = @{
@@ -47,27 +103,47 @@ function Invoke-FuhouseRequest {
 		$params['ContentType'] = 'application/x-www-form-urlencoded; charset=UTF-8'
 	}
 
-	$res = Invoke-RestMethod @params
+	if ($ProfilePage) {
+		# Capture only the profile response envelope. Never log Cookie values,
+		# response HTML, Location query strings or authentication material.
+		$before = $Session.Cookies.GetCookies([uri]$Uri)['PHPSESSID']
+		$beforeValue = if ($before) { $before.Value } else { $null }
+		try { $response = Invoke-WebRequest @params -UseBasicParsing }
+		finally {
+			Get-FuhouseSessionId -Session $Session -ProfileUri ([uri]$Uri) | Out-Null
+		}
+		$after = $Session.Cookies.GetCookies([uri]$Uri)['PHPSESSID']
+		$cookieState = if (-not $after) { 'Missing' }
+			elseif ($beforeValue -cne $after.Value) { 'Changed' }
+			else { 'Unchanged' }
+		$finalUri = $null
+		if ($response.BaseResponse.RequestMessage) { $finalUri = $response.BaseResponse.RequestMessage.RequestUri }
+		elseif ($response.BaseResponse.ResponseUri) { $finalUri = $response.BaseResponse.ResponseUri }
+		return [pscustomobject]@{
+			Content = $response.Content
+			StatusCode = [int]$response.StatusCode
+			FinalUri = $finalUri
+			SessionCookieState = $cookieState
+			HasSetCookie = [bool]$response.Headers['Set-Cookie']
+		}
+	}
+	try { $res = Invoke-RestMethod @params }
+	finally {
+		$profileUri = [uri]::new([uri]$Uri, '/home/user/index.html')
+		Get-FuhouseSessionId -Session $Session -ProfileUri $profileUri | Out-Null
+	}
 	if ($res -is [string] -and ($res -like '*{*' -or $res -like '*[*')) {
 		try { $res = $res | ConvertFrom-Json } catch {}
 	}
 	return $res
 }
 
-function Get-FuhouseResponseCode {
-	param($Response)
-
-	$code = 0
-	if ($null -ne $Response -and $null -ne $Response.code) {
-		[void][int]::TryParse("$($Response.code)", [ref]$code)
-	}
-	return $code
-}
-
 function Get-FuhouseTaskClaimState {
 	param($Response)
 
-	switch (Get-FuhouseResponseCode -Response $Response) {
+	$code = 0
+	if ($null -ne $Response -and $null -ne $Response.code) { [void][int]::TryParse("$($Response.code)", [ref]$code) }
+	switch ($code) {
 		200 { return 'Claimed' }
 		400 { return 'AlreadyClaimed' }
 		401 { return 'RequirementsNotMet' }
@@ -114,8 +190,23 @@ function Invoke-FuhouseAttendance {
 	$jar = $cookieResult.Jar
 	$userAgent = if ($Config.user_agent) { $Config.user_agent } else { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36" }
 	$baseUrl = if ($Config.base_url) { $Config.base_url.TrimEnd('/') } else { "https://boylove.cc" }
+	$seed = $cookieResult.Seed
+	if (-not $seed -or $jar['PHPSESSID'] -cne $seed.Value) {
+		return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'InvalidConfiguration' -Message 'Fuhouse profile session selection is ambiguous'
+	}
+	foreach ($profile in $script:conf.profiles) {
+		if ($profile.platform -ieq 'fuhouse' -and -not [object]::ReferenceEquals($profile, $Profiie) -and
+			(Select-FuhouseCookie -Profile $profile).SessionIds -ccontains $seed.Value) {
+			return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'InvalidConfiguration' -Message 'Multiple Fuhouse profiles share a session'
+		}
+	}
+	$profileUri = [uri]"$baseUrl/home/user/index.html"
+	if ($profileUri.Scheme -ne 'https' -or $profileUri.Authority -ne 'boylove.cc' -or
+		$profileUri.UserInfo -or $profileUri.AbsolutePath -cne '/home/user/index.html') {
+		return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'InvalidConfiguration' -Message 'Session verification requires the configured Fuhouse origin'
+	}
 	$session = New-WebSession -Cookies $jar -For $baseUrl
-
+	Get-FuhouseSessionId -Session $session -ProfileUri $profileUri | Out-Null
 	$headers = @{
 		'Accept'            = 'application/json, text/plain, */*'
 		'Accept-Language'   = 'en-US,en;q=0.9'
@@ -127,41 +218,62 @@ function Invoke-FuhouseAttendance {
 	# 1. Fetch user profile page to verify session, extract nickname, and extract stable UID
 	Out-Log -Level 'DEBUG' -Message "[Fuhouse] Fetching user profile page to extract nickname and UID..."
 	try {
-		$userHtml = Invoke-FuhouseRequest -Uri "$baseUrl/home/user/index.html" -Method 'Get' -Headers $headers -UserAgent $userAgent -Session $session
+		$page = Invoke-FuhouseRequest -Uri "$baseUrl/home/user/index.html" -Method 'Get' -Headers $headers -UserAgent $userAgent -Session $session -ProfilePage
 	}
 	catch {
 		$err = $_
-		Out-Log -Level 'ERROR' -Message "[Fuhouse] Failed to fetch user page: $($err.Exception.Message)"
+		$httpStatus = if ($err.Exception.Response -and $err.Exception.Response.StatusCode) {
+			[int]$err.Exception.Response.StatusCode
+		} else { 0 }
+		if ($httpStatus -eq 401) {
+			Out-Log -Level 'ERROR' -Message '[Fuhouse] Profile request returned HTTP 401'
+			$Embed.title = 'Fuhouse: Authentication Rejected'
+			$Embed.description = $discordText.session_expired
+			return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'AuthenticationFailed' -Message 'Fuhouse profile request returned HTTP 401'
+		}
+		Out-Log -Level 'ERROR' -Message "[Fuhouse] Failed to fetch user page (HTTP status: $httpStatus)"
 		
 		$Embed.title = "Fuhouse: Connection Error"
 		$Embed.description = $discordText.connection_error
-		$Embed.fields += @{ 'name' = 'Error'; 'value' = ($discordText.failed_fetch_page -f $err.Exception.Message); 'inline' = $false }
+		$Embed.fields += @{ 'name' = 'Error'; 'value' = ($discordText.failed_fetch_page -f "HTTP status $httpStatus"); 'inline' = $false }
 		return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'TransportError' -Message 'Fuhouse account validation failed'
 	}
 
-	$displayName = "Unknown"
-	$uid = "Unknown"
-	if ($userHtml -match 'class="namebars"[^>]*>\s*([^\s<]+)\s*</a>') {
-		$displayName = $Matches[1].Trim()
-	}
-	elseif ($userHtml -match 'class="name"[^>]*>\s*([^\s<]+)\s*</p>') {
-		$displayName = $Matches[1].Trim()
-	}
-
-	if ($userHtml -match '__PC_HISTORY_UID\s*=\s*(\d+)') {
-		$uid = $Matches[1].Trim()
-	}
+	$identity = Get-FuhouseProfileEvidence -Page $page -ProfileUri $profileUri
+	$displayName = $identity.DisplayName
+	$uid = $identity.Uid
 
 	if ($uid -eq "Unknown" -or $displayName -eq "Unknown") {
+		# Missing HTML markers do not prove the server rejected the session.
+		# Explicit HTTP rejection or same-origin redirect to a login route is
+		# a separate outcome from changed profile markup or an interstitial.
+		$loginRedirect = $false
+		if ($page.FinalUri -and $page.FinalUri.IsAbsoluteUri) {
+			$origin = [uri]$baseUrl
+			$loginRedirect = $page.FinalUri.Scheme -eq $origin.Scheme -and
+				$page.FinalUri.Authority -eq $origin.Authority -and
+				$page.FinalUri.AbsolutePath -match '(?i)/(login|signin|sign-in)([./]|$)'
+		}
 		$logMsg = Format-LogIdentity -Value $Profiie.console_name -Label 'console_name'
-		Out-Log -Level 'ERROR' -Message "Session expired or invalid cookie for Fuhouse profile: $logMsg"
-		
-		$Embed.title = "Fuhouse: Session Expired"
-		$Embed.description = "Session expired or invalid cookie"
-		$Embed.fields += @{ 'name' = 'Error'; 'value' = $discordText.session_expired; 'inline' = $false }
-		return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'AuthenticationFailed' -Message 'Fuhouse account validation failed'
+		Out-Log -Level 'ERROR' -Message "Fuhouse profile evidence missing for $logMsg (http=$($page.StatusCode), loginRedirect=$loginRedirect, uidPresent=$($uid -ne 'Unknown'), namePresent=$($displayName -ne 'Unknown'), sessionCookie=$($page.SessionCookieState), setCookie=$($page.HasSetCookie))"
+		if ($loginRedirect) {
+			$Embed.title = 'Fuhouse: Session Expired'
+			$Embed.description = 'Profile redirected to login'
+			$Embed.fields += @{ 'name' = 'Error'; 'value' = $discordText.session_expired; 'inline' = $false }
+			return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'AuthenticationFailed' -Message 'Fuhouse profile redirected to login'
+		}
+		$Embed.title = 'Fuhouse: Profile Unverified'
+		$Embed.description = 'Profile markers unavailable; session expiration is not confirmed.'
+		$Embed.fields += @{ 'name' = 'Error'; 'value' = 'Profile not verified; check response contract before changing cookies.'; 'inline' = $false }
+		return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'ProfileEvidenceMissing' -Message 'Fuhouse profile identity could not be verified'
 	}
 
+	if (-not $identity.Verified) {
+		Out-Log -Level 'ERROR' -Message '[Fuhouse] Original profile account could not be verified; attendance not attempted.'
+		$Embed.title = 'Fuhouse: Account Unverified'
+		return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'ProfileEvidenceMissing' -Message 'Original Fuhouse account could not be verified'
+	}
+	Out-Log -Level 'DEBUG' -Message "[Fuhouse] Profile verified (http=$($page.StatusCode), sessionCookie=$($page.SessionCookieState), setCookie=$($page.HasSetCookie))"
 	$logDisplayName = Format-LogIdentity -Value $displayName -Label 'account' -Key $uid
 	Register-LogSecret -Secret $displayName -Label 'nickname'
 	Register-LogSecret -Secret $uid -Label 'uid'
@@ -383,5 +495,12 @@ function Invoke-FuhouseAttendance {
 		$items += New-AttendanceItemResult -Kind 'Failed' -Identity 'Fuhouse reading task' -Reason 'TaskUnconfirmed' -Detail 'Reading task claim not confirmed'
 	}
 
+	$rotationResult = Sync-FuhouseSessionRotation -Session $session -ProfileUri $profileUri -Headers $headers -UserAgent $userAgent -Profiie $Profiie -Seed $seed -Uid $uid
+	if ($rotationResult -eq 'Unconfirmed') {
+		Out-Log -Level 'ERROR' -Message '[Fuhouse] Session persistence was not confirmed; existing secret was not replaced.'
+		$Embed.fields += @{ name = 'Session persistence'; value = 'Replacement session could not be safely saved'; inline = $false }
+		$items += New-AttendanceItemResult -Kind 'Failed' -Identity 'Fuhouse session persistence' -Reason 'SessionRotationUnconfirmed'
+	}
+	else { Out-Log -Level 'INFO' -Message "[Fuhouse] Session persistence: $rotationResult" }
 	return Complete-AttendanceProfileResult -Platform 'fuhouse' -Items $items
 }
