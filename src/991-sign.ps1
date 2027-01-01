@@ -75,6 +75,7 @@ function Invoke-AnimeAttendance {
 	}
 
 	$bot_results = @{}
+	$runFailures = @()
 	foreach ($bot in $conf.display.discord.bots) {
 		$bot_results[$bot.discord_name] = @{
 			BotConfig   = $bot
@@ -148,6 +149,9 @@ function Invoke-AnimeAttendance {
 			default { 'ERROR' }
 		}
 		Out-Log -Level $statusLevel -Message "Profile #$profile_idx ($platform): $($result.Kind); confirmed=$confirmedCount, failed=$failedCount, skipped=$skippedCount, reason=$($result.Reason)"
+		if ($result.Kind -in @('Failure', 'PartialFailure')) {
+			$runFailures += "profile #$profile_idx ($platform): $($result.Kind)"
+		}
 
 		foreach ($bot_name in $bot_results.Keys) {
 			$bot_data = $bot_results[$bot_name]
@@ -163,13 +167,22 @@ function Invoke-AnimeAttendance {
 		$bot_data = $bot_results[$bot_name]
 		if ($bot_data.Embeds.Count) {
 			Out-Log -Level 'DEBUG' -Message "Sending notification:`n$(Format-LogObject -InputObject $bot_data)"
-			Send-DiscordNotification -BotConfig $bot_data.BotConfig -Embeds $bot_data.Embeds -NeedPing $bot_data.AnyNeedPing -PingString (Get-DiscordPing -PingConfig $bot_data.BotConfig.ping) -GlobalConfig $conf
+			try {
+				Send-DiscordNotification -BotConfig $bot_data.BotConfig -Embeds $bot_data.Embeds -NeedPing $bot_data.AnyNeedPing -PingString (Get-DiscordPing -PingConfig $bot_data.BotConfig.ping) -GlobalConfig $conf
+			}
+			catch {
+				Out-Log -Level 'ERROR' -Message 'Discord notification failed for a configured bot.'
+				$runFailures += 'Discord notification failed'
+			}
 		}
 	}
 
 	if ($conf.runtime.pause -and (Get-AnimeAttendanceConsoleSettings -Config $conf).Enabled) {
 		Out-Log -Level 'INFO' -Message 'Press ENTER to continue ...'
 		Read-Host
+	}
+	if ($runFailures.Count -gt 0) {
+		throw "Attendance run completed with $($runFailures.Count) failure(s): $($runFailures -join '; ')"
 	}
 }
 ##MOD_EXEC## Export-ModuleMember -Function Invoke-AnimeAttendance

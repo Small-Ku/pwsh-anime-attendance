@@ -34,6 +34,14 @@ function Get-FuhouseProfileEvidence {
 	$displayName = 'Unknown'
 	$uid = 'Unknown'
 	$content = $Page.Content
+	# The actual profile endpoint can return HTML inside a JSON string.
+	# Decode only that scalar envelope; preserve all existing identity checks.
+	if ([string]$Page.ContentType -match '^application/json(?:\s*;|$)' -and ([string]$content).TrimStart().StartsWith('"')) {
+		try {
+			$decoded = ConvertFrom-Json -InputObject ([string]$content) -ErrorAction Stop
+			if ($decoded -is [string]) { $content = $decoded }
+		} catch {}
+	}
 	if ($content -match 'class="namebars"[^>]*>\s*([^\s<]+)\s*</a>' -or
 		$content -match 'class="name"[^>]*>\s*([^\s<]+)\s*</p>') { $displayName = $Matches[1].Trim() }
 	$uids = @([regex]::Matches([string]$content, '__PC_HISTORY_UID\s*=\s*(\d+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
@@ -123,6 +131,7 @@ function Invoke-FuhouseRequest {
 			Content = $response.Content
 			StatusCode = [int]$response.StatusCode
 			FinalUri = $finalUri
+			ContentType = [string]$response.Headers['Content-Type']
 			SessionCookieState = $cookieState
 			HasSetCookie = [bool]$response.Headers['Set-Cookie']
 		}
@@ -149,6 +158,17 @@ function Get-FuhouseTaskClaimState {
 		401 { return 'RequirementsNotMet' }
 		default { return 'Unknown' }
 	}
+}
+
+function Get-FuhouseErrorSummary {
+	param([System.Management.Automation.ErrorRecord]$ErrorRecord)
+	$exception = $ErrorRecord.Exception
+	$summary = $exception.GetType().Name
+	$status = Get-AnimeAttendanceProperty -Object (Get-AnimeAttendanceProperty -Object $exception -Name 'Response') -Name 'StatusCode'
+	if ($status -is [System.Net.HttpStatusCode]) {
+		$summary += " (HTTP $([int]$status))"
+	}
+	return $summary
 }
 
 function Invoke-FuhouseAttendance {
@@ -255,7 +275,9 @@ function Invoke-FuhouseAttendance {
 				$page.FinalUri.AbsolutePath -match '(?i)/(login|signin|sign-in)([./]|$)'
 		}
 		$logMsg = Format-LogIdentity -Value $Profiie.console_name -Label 'console_name'
-		Out-Log -Level 'ERROR' -Message "Fuhouse profile evidence missing for $logMsg (http=$($page.StatusCode), loginRedirect=$loginRedirect, uidPresent=$($uid -ne 'Unknown'), namePresent=$($displayName -ne 'Unknown'), sessionCookie=$($page.SessionCookieState), setCookie=$($page.HasSetCookie))"
+		$contentType = if ($page.ContentType) { ([string]$page.ContentType -split ';', 2)[0].Trim().ToLowerInvariant() } else { 'unknown' }
+		$contentBytes = [System.Text.Encoding]::UTF8.GetByteCount([string]$page.Content)
+		Out-Log -Level 'ERROR' -Message "Fuhouse profile evidence missing for $logMsg (http=$($page.StatusCode), contentType=$contentType, contentBytes=$contentBytes, loginRedirect=$loginRedirect, uidPresent=$($uid -ne 'Unknown'), namePresent=$($displayName -ne 'Unknown'), sessionCookieState=$($page.SessionCookieState), hasSetCookie=$($page.HasSetCookie))"
 		if ($loginRedirect) {
 			$Embed.title = 'Fuhouse: Session Expired'
 			$Embed.description = 'Profile redirected to login'
@@ -273,7 +295,7 @@ function Invoke-FuhouseAttendance {
 		$Embed.title = 'Fuhouse: Account Unverified'
 		return New-AttendanceProfileFailure -Platform 'fuhouse' -Reason 'ProfileEvidenceMissing' -Message 'Original Fuhouse account could not be verified'
 	}
-	Out-Log -Level 'DEBUG' -Message "[Fuhouse] Profile verified (http=$($page.StatusCode), sessionCookie=$($page.SessionCookieState), setCookie=$($page.HasSetCookie))"
+	Out-Log -Level 'DEBUG' -Message "[Fuhouse] Profile verified (http=$($page.StatusCode), sessionCookieState=$($page.SessionCookieState), hasSetCookie=$($page.HasSetCookie))"
 	$logDisplayName = Format-LogIdentity -Value $displayName -Label 'account' -Key $uid
 	Register-LogSecret -Secret $displayName -Label 'nickname'
 	Register-LogSecret -Secret $uid -Label 'uid'
@@ -299,14 +321,17 @@ function Invoke-FuhouseAttendance {
 			Out-Log -Level 'INFO' -Message "[$logDisplayName] $signInMsg"
 		}
 		else {
-			$signInMsg = if ($signInResult.msg) { $signInResult.msg } else { $discordText.sign_in_failed -f $signInResult.code }
+			$errorCode = 0
+			$safeCode = if ([int]::TryParse([string]$signInResult.code, [ref]$errorCode)) { $errorCode } else { 'Unknown' }
+			$signInMsg = $discordText.sign_in_failed -f $safeCode
 			Out-Log -Level 'ERROR' -Message "[$logDisplayName] $signInMsg"
 		}
 	}
 	catch {
 		$err = $_
-		$signInMsg = $discordText.connection_failed -f $err.Exception.Message
-		Out-Log -Level 'ERROR' -Message "[$logDisplayName] Sign-in exception: $($err.Exception.Message)"
+		$errorSummary = Get-FuhouseErrorSummary -ErrorRecord $err
+		$signInMsg = $discordText.connection_failed -f $errorSummary
+		Out-Log -Level 'ERROR' -Message "[$logDisplayName] Sign-in exception: $errorSummary"
 	}
 
 	$Embed.fields += @{ 'name' = $discordText.daily_sign_in; 'value' = $signInMsg; 'inline' = $true }
@@ -347,15 +372,18 @@ function Invoke-FuhouseAttendance {
 				Out-Log -Level 'INFO' -Message "[$logDisplayName] $($discordText.ads_task): $adsMsg"
 			}
 			else {
-				$adsMsg = if ($claimAds.msg) { $claimAds.msg } else { $discordText.ads_task_claim_failed -f $claimAds.code }
+				$errorCode = 0
+				$safeCode = if ([int]::TryParse([string]$claimAds.code, [ref]$errorCode)) { $errorCode } else { 'Unknown' }
+				$adsMsg = $discordText.ads_task_claim_failed -f $safeCode
 				Out-Log -Level 'WARN' -Message "[$logDisplayName] $($discordText.ads_task): $adsMsg"
 			}
 		}
 	}
 	catch {
 		$err = $_
-		$adsMsg = $discordText.connection_failed -f $err.Exception.Message
-		Out-Log -Level 'ERROR' -Message "[$logDisplayName] Ads Task exception: $($err.Exception.Message)"
+		$errorSummary = Get-FuhouseErrorSummary -ErrorRecord $err
+		$adsMsg = $discordText.connection_failed -f $errorSummary
+		Out-Log -Level 'ERROR' -Message "[$logDisplayName] Ads Task exception: $errorSummary"
 	}
 
 	$Embed.fields += @{ 'name' = $discordText.ads_task; 'value' = $adsMsg; 'inline' = $true }
@@ -434,7 +462,7 @@ function Invoke-FuhouseAttendance {
 					}
 				}
 				catch {
-					Out-Log -Level 'WARN' -Message "[$logDisplayName] Failed to fetch chapters for book ($bookId) - $($_.Exception.Message)"
+					Out-Log -Level 'WARN' -Message "[$logDisplayName] Failed to fetch chapters for book ($bookId) - $(Get-FuhouseErrorSummary -ErrorRecord $_)"
 				}
 			}
 
@@ -475,7 +503,9 @@ function Invoke-FuhouseAttendance {
 					Out-Log -Level 'INFO' -Message "[$logDisplayName] $($discordText.reading_task): $readingMsg"
 				}
 				else {
-					$readingMsg = if ($claimReading.msg) { $claimReading.msg } else { $discordText.reading_task_claim_failed -f $claimReading.code }
+					$errorCode = 0
+					$safeCode = if ([int]::TryParse([string]$claimReading.code, [ref]$errorCode)) { $errorCode } else { 'Unknown' }
+					$readingMsg = $discordText.reading_task_claim_failed -f $safeCode
 					Out-Log -Level 'WARN' -Message "[$logDisplayName] $($discordText.reading_task): $readingMsg"
 				}
 			}
@@ -483,8 +513,9 @@ function Invoke-FuhouseAttendance {
 	}
 	catch {
 		$err = $_
-		$readingMsg = $discordText.connection_failed -f $err.Exception.Message
-		Out-Log -Level 'ERROR' -Message "[$logDisplayName] Reading Task exception: $($err.Exception.Message)"
+		$errorSummary = Get-FuhouseErrorSummary -ErrorRecord $err
+		$readingMsg = $discordText.connection_failed -f $errorSummary
+		Out-Log -Level 'ERROR' -Message "[$logDisplayName] Reading Task exception: $errorSummary"
 	}
 
 	$Embed.fields += @{ 'name' = $discordText.reading_task; 'value' = $readingMsg; 'inline' = $true }
